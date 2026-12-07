@@ -17,6 +17,7 @@ import {
 } from "../lib/activeRooms";
 import { randomInt } from "../lib/csprng";
 import { persistSeriesArchive } from "../lib/seriesArchives";
+import { CLEANUP_RETRY_MAX_DELAY_MS, CLEANUP_RETRY_WINDOW_MS } from "../lib/cleanupRetry";
 
 interface Member extends SeriesParticipant {
   browserId?: string;
@@ -124,7 +125,26 @@ export class GameSeries {
 
       for (const resolve of this.waiters) resolve();
     } catch (error) {
-      await this.state.storage.setAlarm(Date.now() + 5000);
+      const now = Date.now();
+      // Time since cleanup became due doubles each retry: 5s, 10s, 20s ... capped at an hour.
+      const failingFor = record?.cleanupAt ? Math.max(0, now - record.cleanupAt) : 0;
+
+      // Stop after a day so a broken archive store (for example R2 disabled on
+      // the account) cannot keep this alarm alive forever.
+      if (record && failingFor >= CLEANUP_RETRY_WINDOW_MS) {
+        console.error(`series ${record.code}: giving up on archive; purging`, error);
+        await this.state.storage.deleteAlarm();
+        await this.state.storage.deleteAll();
+        this.record = null;
+
+        for (const resolve of this.waiters) resolve();
+
+        return;
+      }
+
+      await this.state.storage.setAlarm(
+        now + Math.min(Math.max(5000, failingFor), CLEANUP_RETRY_MAX_DELAY_MS),
+      );
       throw error;
     }
   }
