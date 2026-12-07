@@ -8,6 +8,7 @@ import type { WireValue } from "@llmgames/game-catalog";
 import { describe, expect, it, vi } from "vitest";
 
 import { BaseGameRoom, FINAL_STATE_DELIVERY_GRACE_MS } from "../../durable-objects/BaseGameRoom";
+import { CLEANUP_RETRY_WINDOW_MS } from "../../lib/cleanupRetry";
 import type { BaseGameState, Player } from "../../durable-objects/types";
 
 class ArchiveRoom extends BaseGameRoom<BaseGameState & { winner: string | null }> {
@@ -81,7 +82,7 @@ class ArchiveRoom extends BaseGameRoom<BaseGameState & { winner: string | null }
   }
 }
 
-function harness(failFirstUpload = false, failFirstDirectory = false) {
+function harness(failFirstUpload = false, failFirstDirectory = false, failEveryUpload = false) {
   const storage = new Map<string, unknown>();
 
   const sql = new SqliteRoomSql();
@@ -98,6 +99,8 @@ function harness(failFirstUpload = false, failFirstDirectory = false) {
   const uploads = vi.spyOn(bucket, "put");
 
   if (failFirstUpload) uploads.mockRejectedValueOnce(new Error("R2 unavailable"));
+
+  if (failEveryUpload) uploads.mockRejectedValue(new Error("Please enable R2 (10042)"));
   const db = migratedDb();
   db.sqlite.prepare("INSERT INTO users(id,email) VALUES ('owner-user','owner@example.test')").run();
   db.sqlite
@@ -171,6 +174,40 @@ async function create(room: ArchiveRoom): Promise<void> {
 }
 
 describe("completed game archive lifecycle", () => {
+  it("backs off archive retries and purges the room after the retry window", async () => {
+    const test = harness(false, false, true);
+    await test.initialized;
+    await create(test.room);
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const realNow = Date.now.bind(Date);
+    let offset = 0;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => realNow() + offset);
+
+    try {
+      test.room.finish();
+      await test.room.fetch(new Request("https://room.test/agent/view?playerId=agent-seat-id"));
+      offset += FINAL_STATE_DELIVERY_GRACE_MS;
+      await test.room.alarm();
+      await vi.waitFor(() => expect(test.getUploadAttempts()).toBe(1));
+      const firstDelay = test.getAlarm()! - Date.now();
+
+      await test.room.alarm();
+      await vi.waitFor(() => expect(test.getUploadAttempts()).toBe(2));
+      const secondDelay = test.getAlarm()! - Date.now();
+
+      expect(secondDelay).toBeGreaterThan(firstDelay);
+      expect(test.storage.size).toBeGreaterThan(0);
+
+      offset += CLEANUP_RETRY_WINDOW_MS;
+      await test.room.alarm();
+      await vi.waitFor(() => expect(test.storage.size).toBe(0));
+      expect(log).toHaveBeenCalledWith(expect.stringContaining("giving up on game-log archive"));
+    } finally {
+      clock.mockRestore();
+      log.mockRestore();
+    }
+  });
+
   it("keeps the ended outbox and retries when the broadcast directory fails", async () => {
     const test = harness(false, true);
     await test.initialized;

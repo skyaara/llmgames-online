@@ -1,4 +1,9 @@
 import {
+  CLEANUP_RETRY_WINDOW_MS,
+  cleanupRetryDelay,
+  type CleanupFailure,
+} from "../lib/cleanupRetry";
+import {
   wireValueSchema,
   wireObjectSchema,
   type WireValue,
@@ -4801,6 +4806,36 @@ export abstract class BaseGameRoom<TState extends BaseGameState> {
    *
    * @returns {Promise<void>}
    */
+  /**
+   * Schedule another cleanup attempt with exponential backoff. Returns false once
+   * the room has been failing for CLEANUP_RETRY_WINDOW_MS: the caller then purges
+   * the room rather than keeping an alarm alive forever (for example while R2 is
+   * disabled on the account, which fails every archive upload).
+   */
+  private async retryCleanupLater(step: string, baseDelayMs: number): Promise<boolean> {
+    const now = Date.now();
+
+    const failure = (await this.state.storage.get<CleanupFailure>("cleanupFailure")) ?? {
+      firstAt: now,
+      attempts: 0,
+    };
+
+    failure.attempts += 1;
+
+    if (now - failure.firstAt >= CLEANUP_RETRY_WINDOW_MS) {
+      console.error(
+        `${this.roomLabel}: giving up on ${step} after ${failure.attempts} attempts; purging the room`,
+      );
+
+      return false;
+    }
+
+    await this.state.storage.put("cleanupFailure", failure);
+    await this.state.storage.setAlarm(now + cleanupRetryDelay(failure.attempts, baseDelayMs));
+
+    return true;
+  }
+
   private async cleanup(closeReason = "Game ended"): Promise<void> {
     this.stopTimers();
 
@@ -4861,25 +4896,21 @@ export abstract class BaseGameRoom<TState extends BaseGameState> {
             .run();
         }
       } catch (error) {
-        console.error(`${this.roomLabel}: final broadcast snapshot failed; retrying`, error);
-        await this.state.storage.setAlarm(Date.now() + 60_000);
+        console.error(`${this.roomLabel}: final broadcast snapshot failed`, error);
 
-        return;
+        if (await this.retryCleanupLater("final broadcast snapshot", 60_000)) return;
       }
 
       const archived = await this.queueCompletedGameArchive(closeReason);
 
       if (!archived) {
         this.archivePersist = null;
-        await this.state.storage.setAlarm(Date.now() + 60_000);
 
-        return;
+        if (await this.retryCleanupLater("game-log archive", 60_000)) return;
       }
 
       if (!(await this.reportSeriesResult(closeReason))) {
-        await this.state.storage.setAlarm(Date.now() + 5000);
-
-        return;
+        if (await this.retryCleanupLater("series result report", 5000)) return;
       }
     }
 
